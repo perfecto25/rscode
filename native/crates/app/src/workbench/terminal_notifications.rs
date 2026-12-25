@@ -32,6 +32,15 @@ impl Workbench {
         self.apply_osc99_effects(id, effects, window, cx);
     }
 
+    /// Revoke pending callbacks before closing the old process's notifications. A reused
+    /// terminal keeps its instance id and its next handler can issue the same key.
+    pub(super) fn clear_terminal_notifications(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let keys: Vec<_> = self.terminal_view.osc99_notifications.extract_if(.., |entry| entry.0 == id).map(|entry| entry.2).collect();
+        for key in keys {
+            self.close_notification(key, window, cx);
+        }
+    }
+
     fn apply_osc99_effects(&mut self, id: u32, effects: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
@@ -56,7 +65,7 @@ impl Workbench {
                 }
                 Effect::Write(text) => {
                     if let Some(instance) = self.terminal_view.instance_mut(id) {
-                        instance.input(&text);
+                        instance.answer_notification(&text);
                     }
                 }
             }
@@ -66,7 +75,7 @@ impl Workbench {
     fn show_osc99_notification(&mut self, id: u32, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
         let mut notification = Notification::new(if shown.warning { Severity::Warning } else { Severity::Info }, shown.message);
         notification.id = shown.id.as_ref().map(|id| format!("terminal.osc99.{id}"));
-        notification.source = Some("Terminal".into());
+        notification.source = Some(crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/notification/browser/terminalNotificationHandler#terminalNotificationSource"), "Terminal").into_owned());
         notification.source_id = Some("terminal".into());
         if let Some(priority) = shown.priority {
             notification.priority = priority;
@@ -75,8 +84,8 @@ impl Workbench {
             notification.primary.push(Action { id: format!("terminal.osc99.button.{index}"), label: label.clone(), run: Run::Reply(index as u64 + 1) });
         }
         notification.secondary = vec![
-            Action { id: "terminal.osc99.dismiss".into(), label: "Dismiss".into(), run: Run::Reply(DISMISS) },
-            Action { id: "terminal.osc99.disable".into(), label: "Disable Terminal Notifications".into(), run: Run::Reply(DISABLE) },
+            Action { id: "terminal.osc99.dismiss".into(), label: crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/notification/browser/terminalNotificationHandler#terminalNotificationDismiss"), "Dismiss").into_owned(), run: Run::Reply(DISMISS) },
+            Action { id: "terminal.osc99.disable".into(), label: crate::nls::localize_key(Some("vs/workbench/contrib/terminalContrib/notification/browser/terminalNotificationHandler#terminalNotificationDisable"), "Disable Terminal Notifications").into_owned(), run: Run::Reply(DISABLE) },
         ];
         let Some(key) = self.notify(notification) else { return };
         let (sender, receiver) = futures::channel::oneshot::channel();
@@ -117,6 +126,9 @@ impl Workbench {
             cx.spawn_in(window, async move |workbench, cx| {
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
                 let _ = workbench.update_in(cx, |workbench, window, cx| {
+                    if !workbench.terminal_view.osc99_notifications.contains(&(id, handler_key, key)) {
+                        return;
+                    }
                     let Some(instance) = workbench.terminal_view.instance_mut(id) else { return };
                     let effects = instance.osc99.auto_closed(handler_key);
                     workbench.apply_osc99_effects(id, effects, window, cx);

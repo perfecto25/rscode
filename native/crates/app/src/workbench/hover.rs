@@ -18,10 +18,104 @@ use super::context_menu::{LayoutAnchorPosition, layout2d};
 use super::list_scroll::SCROLLBAR_SIZE;
 use super::markdown_view::MarkdownStyle;
 use crate::markdown::{Block, MarkdownString, Span, parse};
-use crate::notifications::{Node, parse_linked_text};
 
 #[cfg(test)]
 mod tests;
+
+/// menuEntryActionViewItem.ts `getTooltip` appends the shortcut to the localized action title.
+/// Resolve only built-in pairs when the hover opens. A command may have several titles, and a
+/// contributed view can share a title with a built-in action.
+fn action_title<'a>(command: &str, title: &'a str) -> std::borrow::Cow<'a, str> {
+    let key = match (command, title) {
+        ("workbench.action.navigateBack", "Go Back") => "vs/workbench/browser/parts/editor/editorActions#navigateBack",
+        ("workbench.action.navigateForward", "Go Forward") => "vs/workbench/browser/parts/editor/editorActions#navigateForward",
+        ("workbench.action.customizeLayout", "Customize Layout...") => "vs/workbench/browser/actions/layoutActions#customizeLayout",
+        ("workbench.action.toggleSidebarVisibility", "Toggle Primary Side Bar") => "vs/workbench/browser/actions/layoutActions#toggleSideBar",
+        ("workbench.action.togglePanel", "Toggle Panel") => "vs/workbench/browser/parts/panel/panelActions#togglePanel",
+        ("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#toggleSecondarySideBar",
+        ("editor.closeTestPeek", "Close") => "vs/workbench/contrib/testing/browser/testingOutputPeek#close",
+        ("workbench.action.openSettingsJson", "Open Settings (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openSettingsJson",
+        ("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)") => "vs/workbench/contrib/preferences/browser/preferences.contribution#openGlobalKeybindingsFile",
+        ("workbench.files.action.createFileFromExplorer", "New File...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFile",
+        ("workbench.files.action.createFolderFromExplorer", "New Folder...") => "vs/workbench/contrib/files/browser/views/explorerView#createNewFolder",
+        ("workbench.files.action.refreshFilesExplorer", "Refresh Explorer") => "vs/workbench/contrib/files/browser/views/explorerView#refreshExplorer",
+        ("workbench.files.action.collapseExplorerFolders", "Collapse Folders in Explorer") => "vs/workbench/contrib/files/browser/views/explorerView#collapseExplorerFolders",
+        ("workbench.action.files.newUntitledFile", "New Untitled Text File") => "vs/workbench/contrib/files/browser/views/openEditorsView#newUntitledFile",
+        ("workbench.action.toggleEditorGroupLayout", "Toggle Vertical/Horizontal Editor Layout") => "vs/workbench/contrib/files/browser/views/openEditorsView#flipLayout",
+        ("workbench.action.files.saveAll", "Save All") => "vs/workbench/contrib/files/browser/fileConstants#saveAll",
+        ("workbench.action.closeAllEditors", "Close All Editors") => "vs/workbench/browser/parts/editor/editorActions#closeAllEditors",
+        ("workbench.action.disableCompactAuxiliaryWindow", "Turn Off Compact Mode") => "vs/workbench/browser/parts/editor/auxiliaryEditorPart#disableCompactAuxiliaryWindow",
+        ("workbench.action.enableCompactAuxiliaryWindow", "Turn On Compact Mode") => "vs/workbench/browser/parts/editor/auxiliaryEditorPart#enableCompactAuxiliaryWindow",
+        ("workbench.action.disableWindowAlwaysOnTop", "Turn Off Always on Top") => "vs/workbench/electron-browser/actions/windowActions#disableWindowAlwaysOnTop",
+        ("workbench.action.enableWindowAlwaysOnTop", "Turn On Always on Top") => "vs/workbench/electron-browser/actions/windowActions#enableWindowAlwaysOnTop",
+        ("workbench.action.unlockEditorGroup", "Unlock Group") => "vs/workbench/browser/parts/editor/editor.contribution#unlockGroupAction",
+        ("workbench.action.lockEditorGroup", "Lock Group") => "vs/workbench/browser/parts/editor/editor.contribution#lockGroupAction",
+        ("workbench.action.closeGroup", "Close Group") => "vs/workbench/browser/parts/editor/editor.contribution#closeGroupAction",
+        ("editor.action.dirtydiff.next", "Show Next Change") => "vs/workbench/contrib/scm/browser/quickDiffWidget#show next change",
+        ("editor.action.dirtydiff.previous", "Show Previous Change") => "vs/workbench/contrib/scm/browser/quickDiffWidget#show previous change",
+        ("workbench.action.compareEditor.swapSides", "Swap Left and Right Side") => "vs/workbench/browser/parts/editor/editor.contribution#swapDiffSides",
+        ("workbench.action.compareEditor.previousChange", "Previous Change") => "vs/workbench/browser/parts/editor/editor.contribution#navigate.prev.label",
+        ("workbench.action.compareEditor.nextChange", "Next Change") => "vs/workbench/browser/parts/editor/editor.contribution#navigate.next.label",
+        ("toggle.diff.ignoreTrimWhitespace", "Show Leading/Trailing Whitespace Differences") => "vs/workbench/browser/parts/editor/editor.contribution#ignoreTrimWhitespace.label",
+        ("diffEditor.toggleCollapseUnchangedRegions", "Toggle Collapse Unchanged Regions") => "vs/editor/browser/widget/diffEditor/commands#toggleCollapseUnchangedRegions",
+        ("editor.action.increaseHoverVerbosityLevel", "Increase Hover Verbosity") => "vs/editor/contrib/hover/browser/markdownHoverParticipant#increaseVerbosity",
+        ("editor.action.decreaseHoverVerbosityLevel", "Decrease Hover Verbosity") => "vs/editor/contrib/hover/browser/markdownHoverParticipant#decreaseVerbosity",
+        ("editor.action.marker.next", "Go to Next Problem (Error, Warning, Info)") => "vs/editor/contrib/gotoError/browser/gotoError#markerAction.next.label",
+        ("editor.action.marker.prev", "Go to Previous Problem (Error, Warning, Info)") => "vs/editor/contrib/gotoError/browser/gotoError#markerAction.previous.label",
+        ("editor.showOutgoingCalls", "Show Outgoing Calls") => "vs/workbench/contrib/callHierarchy/browser/callHierarchy.contribution#title.outgoing",
+        ("editor.showIncomingCalls", "Show Incoming Calls") => "vs/workbench/contrib/callHierarchy/browser/callHierarchy.contribution#title.incoming",
+        ("editor.showSubtypes", "Show Subtypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.subtypes",
+        ("editor.showSupertypes", "Show Supertypes") => "vs/workbench/contrib/typeHierarchy/browser/typeHierarchy.contribution#title.supertypes",
+        ("closeReferenceSearch", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("editor.closeCallHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("editor.closeTypeHierarchy", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("merge.acceptAllInput1", "Accept All Incoming Changes from Left") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.acceptAllInput1",
+        ("merge.acceptAllInput2", "Accept All Current Changes from Right") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.acceptAllInput2",
+        ("mergeEditor.compareInput1WithBase", "Compare With Base") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.compareWithBase",
+        ("mergeEditor.compareInput2WithBase", "Compare With Base") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.compareWithBase",
+        ("mergeEditor.resetResultToBaseAndAutoMerge", "Reset Result") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#mergeEditor.resetResultToBaseAndAutoMerge",
+        ("closeMarkersNavigation", "Close") => "vs/editor/contrib/peekView/browser/peekView#label.close",
+        ("notification.clear", "Clear Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#clearNotification",
+        ("notification.collapse", "Collapse Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#collapseNotification",
+        ("notification.expand", "Expand Notification") => "vs/workbench/browser/parts/notifications/notificationsActions#expandNotification",
+        ("notifications.clearAll", "Clear All Notifications") => "vs/workbench/browser/parts/notifications/notificationsActions#clearNotifications",
+        ("notifications.hideList", "Hide Notifications") => "vs/workbench/browser/parts/notifications/notificationsActions#hideNotificationsCenter",
+        ("notifications.toggleList", "Toggle Notifications") => "vs/workbench/browser/parts/notifications/notificationsCommands#toggleNotifications",
+        ("settings.action.clearSearchResults", "Clear Settings Search Input") => "vs/workbench/contrib/preferences/browser/settingsEditor2#clearInput",
+        ("settings.action.suggestFilters", "Filter Settings") => "vs/workbench/contrib/preferences/browser/settingsEditor2#filterInput",
+        ("settings.action.showContextMenu", "More Actions...") => "vs/workbench/contrib/preferences/browser/settingsTree#settingsContextMenuTitle",
+        ("keybindings.editor.clearSearchResults", "Clear Keybindings Search Input") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#clearInput",
+        ("keybindings.editor.recordSearchKeys", "Record Keys") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#recordKeysLabel",
+        ("keybindings.editor.toggleSortByPrecedence", "Sort by Precedence (Highest first)") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#sortByPrecedeneLabel",
+        ("keybindings.editor.defineKeybinding", "Change Keybinding") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#editKeybindingLabel",
+        ("keybindings.editor.defineKeybinding", "Add Keybinding") => "vs/workbench/contrib/preferences/browser/keybindingsEditor#addKeybindingLabel",
+        ("workbench.action.moveModalEditorToMain", "Open Modal Editor in Main Window") => "vs/workbench/browser/parts/editor/editorCommands#moveToMainWindow",
+        ("workbench.action.toggleModalEditorMaximized", "Restore Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#restoreModalEditorSize",
+        ("workbench.action.toggleModalEditorMaximized", "Maximize Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#toggleModalEditorMaximized",
+        ("workbench.action.closeModalEditor", "Close Modal Editor") => "vs/workbench/browser/parts/editor/editorCommands#closeModalEditor",
+        ("workbench.action.toggleMaximizedPanel", "Maximize Panel Size") => "vs/workbench/browser/parts/panel/panelActions#maximizePanel",
+        ("workbench.action.toggleMaximizedPanel", "Restore Panel Size") => "vs/workbench/browser/parts/panel/panelActions#minimizePanel",
+        ("workbench.action.closePanel", "Hide Panel") => "vs/workbench/browser/parts/panel/panelActions#closePanel",
+        ("workbench.action.toggleMaximizedAuxiliaryBar", "Restore Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#restoreAuxiliaryBar",
+        ("workbench.action.toggleMaximizedAuxiliaryBar", "Maximize Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#maximizeAuxiliaryBarTooltip",
+        ("workbench.action.closeAuxiliaryBar", "Hide Secondary Side Bar") => "vs/workbench/browser/parts/auxiliarybar/auxiliaryBarActions#closeSecondarySideBar",
+        ("additionalComposites.action", "Additional Views") => "vs/workbench/browser/parts/compositeBarActions#additionalViews",
+        ("merge.openResult", "Open File") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#openfile",
+        ("merge.goToPreviousUnhandledConflict", "Go to Previous Unhandled Conflict") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.goToPreviousUnhandledConflict",
+        ("merge.goToNextUnhandledConflict", "Go to Next Unhandled Conflict") => "vs/workbench/contrib/mergeEditor/browser/commands/commands#merge.goToNextUnhandledConflict",
+        ("multiDiffEditor.goToFile", "Open File") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToFile",
+        ("multiDiffEditor.goToPreviousChange", "Go to Previous Change") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToPreviousChange",
+        ("multiDiffEditor.goToNextChange", "Go to Next Change") => "vs/workbench/contrib/multiDiffEditor/browser/actions#goToNextChange",
+        ("multiDiffEditor.collapseAll", "Collapse All Diffs") => "vs/workbench/contrib/multiDiffEditor/browser/actions#collapseAllDiffs",
+        ("multiDiffEditor.expandAll", "Expand All Diffs") => "vs/workbench/contrib/multiDiffEditor/browser/actions#ExpandAllDiffs",
+        ("workbench.actions.view.problems", _) => return crate::nls::localize_in("workbench.panel.markers", title),
+        ("workbench.action.output.toggleOutput", _) => return crate::nls::localize_in("workbench.panel.output", title),
+        ("workbench.debug.action.toggleRepl", _) => return crate::nls::localize_in("workbench.panel.repl", title),
+        ("workbench.action.terminal.toggleTerminal", _) => return crate::nls::localize_in("terminal", title),
+        _ => return std::borrow::Cow::Borrowed(title),
+    };
+    crate::nls::localize_key(Some(key), title)
+}
 
 /// hoverWidget.ts `Constants`.
 const POINTER_SIZE: f32 = 3.;
@@ -35,7 +129,6 @@ const PADDING_Y: f32 = 2.;
 const MAX_WIDTH: f32 = 700.;
 const TEXT_MAX_WIDTH: f32 = 500.;
 const STATUS_BAR_HEIGHT: f32 = 22.;
-const POLICY_ACTION: &str = "View policy settings";
 /// CompositeMouseTracker's `_eventDebounceDelay` and WorkbenchHoverDelegate's `timeLimit`.
 const MOUSE_OUT_DELAY: Duration = Duration::from_millis(200);
 /// `.with-pointer` has 3px corners; roundedCorners.css gives other hovers cornerRadius.large.
@@ -73,6 +166,9 @@ pub enum HoverContent {
     Policy(String),
     /// treeView.ts `getHover` of an extension's tree item whose tooltip the host resolves (`$resolve`) when it shows.
     TreeItem { view: &'static str, handle: String },
+    /// scmHistory.ts `toHistoryItemHoverContent`: resolved from `ScmGraph::view_models` when the hover opens, so the
+    /// Graph list rows do not allocate a tooltip JSON tree on every frame.
+    ScmHistoryItem(usize),
 }
 
 /// What the target's hover delegate decides.
@@ -420,10 +516,14 @@ impl Workbench {
     }
 
     fn show_hover(&mut self, fade_in: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.hovers.target.clone().filter(|_| !self.hovers.dismissed) else { return };
+        let Some(mut target) = self.hovers.target.clone().filter(|_| !self.hovers.dismissed) else { return };
         // `_createHover`: no other hover while a locked (sticky) one shows.
         if self.hovers.is_sticky() && self.hovers.shown.as_ref().is_some_and(|shown| shown.target.id != target.id) {
             return;
+        }
+        if let HoverContent::ScmHistoryItem(index) = target.content {
+            let Some(view_model) = self.scm_graph.view_models.get(index) else { return };
+            target.content = super::scm_graph_view::history_item_hover(&view_model.history_item);
         }
         self.hovers.pending = None;
         self.hovers.hiding = None;
@@ -455,6 +555,10 @@ impl Workbench {
         };
         let text = self.hover_text(&content, window);
         let shown = self.hovers.shown.as_mut().expect("checked above");
+        // The replacement owns new link spans and a new size. Return focus to the
+        // container so the next Tab uses the current content (hoverWidget.ts addFocusTrap).
+        shown.focused_link = None;
+        shown.measured = Rc::default();
         shown.text = text;
         shown.target.content = content.clone();
         self.hovers.last = Some(shown.target.clone());
@@ -467,7 +571,7 @@ impl Workbench {
     pub(super) fn last_hover_text(&self, window: &Window) -> Option<String> {
         let content = &self.hovers.last.as_ref()?.content;
         Some(match content {
-            HoverContent::Markdown(markdown) => markdown_value(markdown).split("\n\n").filter(|paragraph| paragraph.trim() != "---").map(|paragraph| linked_text_label(&parse_linked_text(paragraph))).collect(),
+            HoverContent::Markdown(markdown) => crate::markdown::plain_text(&markdown_blocks(markdown)),
             _ => self.hover_text(content, window),
         })
     }
@@ -613,11 +717,12 @@ impl Workbench {
         match content {
             HoverContent::Text(text) | HoverContent::Preview(text) | HoverContent::Policy(text) => text.clone(),
             HoverContent::Markdown(markdown) => markdown_value(markdown),
-            HoverContent::Action { title, command } => self.keybindings.resolver.append_keybinding(title, command, &self.key_context(window)),
+            HoverContent::Action { title, command } => self.keybindings.resolver.append_keybinding(&action_title(command, title), command, &self.key_context(window)),
             HoverContent::Composite { title, container } => self.composite_title(title, container, window),
             HoverContent::LanguageStatus => self.language_status_hover_text(),
-            HoverContent::Update => "Update".into(),
-            HoverContent::TreeItem { .. } => "Loading...".into(),
+            HoverContent::Update => crate::nls::localize_key(Some("vs/workbench/contrib/update/browser/updateTitleBarEntry#updateIndicator.update"), "Update").into_owned(),
+            HoverContent::TreeItem { .. } => crate::nls::localize_key(Some("vs/platform/hover/browser/updatableHoverWidget#iconLabel.loading"), "Loading...").into_owned(),
+            HoverContent::ScmHistoryItem(index) => self.scm_graph.view_models.get(*index).map(|view_model| self.hover_text(&super::scm_graph_view::history_item_hover(&view_model.history_item), window)).unwrap_or_default(),
         }
     }
 
@@ -634,8 +739,10 @@ impl Workbench {
             HoverContent::Update => Some(self.update_tooltip(window, cx)),
             _ => None,
         };
-        let policy = matches!(hover.target.content, HoverContent::Policy(_));
-        let interactive_rows = language_status.is_some() || policy;
+        let policy = matches!(hover.target.content, HoverContent::Policy(_)).then(|| {
+            crate::nls::localize_key(Some("vs/workbench/contrib/preferences/browser/settingsEditorSettingIndicators#policyFilterLink"), "View policy settings")
+        });
+        let interactive_rows = language_status.is_some() || policy.is_some();
         let is_markdown = markdown.is_some();
         // Markdown is measured as it draws.
         let mut content_width = if is_markdown { 0. } else { text_width(&hover.text, false, window) };
@@ -652,8 +759,8 @@ impl Workbench {
             content_height = wrapped_lines(&hover.text, window) as f32 * LINE_HEIGHT;
         }
         // hoverWidget.css `.hover-row.status-bar`: a 1px top border over 22px lines, the action 8px in and 16px before the end.
-        if policy {
-            content_width = content_width.max(text_width(POLICY_ACTION, false, window) + 2. * PADDING_X);
+        if let Some(action) = &policy {
+            content_width = content_width.max(text_width(action, false, window) + 2. * PADDING_X);
             content_height += 1. + STATUS_BAR_HEIGHT;
         }
         if let Some((content_size, _)) = &language_status {
@@ -733,7 +840,7 @@ impl Workbench {
                 }
             })
             .when(wraps, |panel| panel.child(div().debug_selector(|| "workbench-hover-text".into()).when(overflows, |text| text.whitespace_normal()).child(hover.text.clone())))
-            .when(policy, |panel| panel.child(self.policy_status_bar(cx)))
+            .when_some(policy, |panel, label| panel.child(self.policy_status_bar(label, cx)))
             .when(preview, |panel| panel.child(
                 div()
                     .relative()
@@ -806,7 +913,7 @@ impl Workbench {
 
     /// hoverWidget.ts `HoverAction` in `.hover-row.status-bar`, over the panel's padding; hoverService.ts gives the row a top
     /// border of the hover border at half alpha.
-    fn policy_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn policy_status_bar(&self, label: std::borrow::Cow<'static, str>, cx: &mut Context<Self>) -> impl IntoElement {
         let mut separator = self.color("editorHoverWidget.border");
         separator.a *= 0.5;
         let action = div()
@@ -815,7 +922,7 @@ impl Workbench {
             .mr(px(16.))
             .cursor_pointer()
             .text_color(self.hover_link_color("textLink.foreground"))
-            .child(POLICY_ACTION)
+            .child(SharedString::from(label))
             .on_click(cx.listener(|workbench, _, window, cx| {
                 workbench.dismiss_hover(cx);
                 workbench.apply_settings_filter("@hasPolicy", window, cx);
@@ -908,25 +1015,22 @@ fn wrapped_lines(text: &str, window: &Window) -> usize {
     lines.map(|lines| lines.iter().map(|line| line.wrap_boundaries().len() + 1).sum()).unwrap_or(1)
 }
 
-fn linked_text_label(nodes: &[Node]) -> String {
-    nodes.iter().map(|node| match node {
-        Node::Text(text) => text.as_str(),
-        Node::Link { label, .. } => label.as_str(),
-    }).collect()
-}
-
 /// The hrefs of the hover's markdown links, in tab order.
 fn hover_link_hrefs(shown: &ShownHover) -> Vec<String> {
     let HoverContent::Markdown(markdown) = &shown.target.content else { return Vec::new() };
     let mut blocks = markdown_blocks(markdown);
-    link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()).collect()
+    link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.as_deref().map(str::to_owned)).collect()
 }
 
 /// The hover's `IMarkdownString`s: the one, or the non-empty sections of an array.
 fn markdown_sections(markdown: &Value) -> Vec<MarkdownString<'_>> {
+    section_values(markdown).into_iter().map(MarkdownString::from_value).collect()
+}
+
+fn section_values(markdown: &Value) -> Vec<&Value> {
     match markdown {
-        Value::Array(sections) => sections.iter().filter(|section| !crate::markdown::is_empty(section)).map(MarkdownString::from_value).collect(),
-        _ => vec![MarkdownString::from_value(markdown)],
+        Value::Array(sections) => sections.iter().filter(|section| !crate::markdown::is_empty(section)).collect(),
+        _ => vec![markdown],
     }
 }
 
@@ -934,12 +1038,24 @@ fn markdown_value(markdown: &Value) -> String {
     markdown_sections(markdown).iter().map(|section| section.value).collect::<Vec<_>>().join("\n\n")
 }
 
-/// Each section parsed with its own `isTrusted`, its links numbered on from the section before.
+/// The port's `class` of a hover section that scmHistory.ts `toHistoryItemHoverContent` renders into an element with
+/// the class `history-item-hover-references` (the history item's reference labels).
+pub(super) const HISTORY_ITEM_HOVER_REFERENCES: &str = "history-item-hover-references";
+
+/// Each section parsed with its own `isTrusted`, its links numbered on from the section before; the paragraphs of a
+/// `history-item-hover-references` section lay their labels out 4px apart (scm.css).
 fn markdown_blocks(markdown: &Value) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut links = 0;
-    for section in markdown_sections(markdown) {
-        let mut section_blocks = parse(&section);
+    for section in section_values(markdown) {
+        let mut section_blocks = parse(&MarkdownString::from_value(section));
+        if section["class"] == HISTORY_ITEM_HOVER_REFERENCES {
+            for block in &mut section_blocks {
+                if let Block::Paragraph(inline) = block {
+                    inline.labels = true;
+                }
+            }
+        }
         for spans in link_spans(&mut section_blocks) {
             links += 1;
             for span in spans {
@@ -958,10 +1074,10 @@ pub(super) fn link_spans(blocks: &mut [Block]) -> Vec<Vec<&mut Span>> {
     for block in blocks {
         match block {
             Block::Paragraph(inline) | Block::Heading(_, inline) => {
-                for span in &mut inline.spans {
-                    if span.link.is_none() {
-                        continue;
-                    }
+                let mut spans: Vec<&mut Span> = inline.spans.iter_mut().chain(inline.icon_links.iter_mut().map(|(_, span)| span)).filter(|span| span.link.is_some()).collect();
+                // Links are numbered in document order; an icon's span goes with the text of its link.
+                spans.sort_by_key(|span| span.link_index);
+                for span in spans {
                     let continues = links.last().is_some_and(|link| link[0].link_index == span.link_index);
                     match links.last_mut().filter(|_| continues) {
                         Some(link) => link.push(span),

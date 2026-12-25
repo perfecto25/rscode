@@ -289,6 +289,18 @@ impl WindowInvalidator {
         self.inner.borrow_mut().dirty_views = views;
     }
 
+    /// Notes that `view` begins to render in the frame being drawn: a
+    /// notification it got earlier in this frame (from a view around it
+    /// writing into it as that one rendered) is drawn by this render, so it
+    /// no longer asks for the next frame. One it gets while or after it
+    /// renders (a size measured in prepaint) still does.
+    pub(crate) fn note_view_rendering(&self, view: EntityId) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.draw_phase != DrawPhase::None {
+            inner.dirty_views.remove(&view);
+        }
+    }
+
     pub(crate) fn not_drawing(&self) -> bool {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
@@ -3642,7 +3654,13 @@ impl Window {
 
     /// Returns the regions of this window obscured by system UI and the keyboard.
     pub fn insets(&self) -> WindowInsets {
-        self.platform_window.insets()
+        let insets = self.platform_window.insets();
+        let scale = 1.0 / self.zoom_factor;
+        WindowInsets {
+            safe_area: insets.safe_area.map(|inset| *inset * scale),
+            ime: insets.ime.map(|inset| *inset * scale),
+            corner_radii: insets.corner_radii.map(|radius| *radius * scale),
+        }
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -3725,7 +3743,9 @@ impl Window {
     /// During drawing this is a consistent frame snapshot. Outside drawing it
     /// reflects the latest platform sample, not a synchronous geometry query.
     pub fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.visual_viewport_bounds()
+        self.platform_window
+            .visual_viewport_bounds()
+            .map(|pixels| pixels * (1.0 / self.zoom_factor))
     }
 
     /// Returns a conservative rectangle avoiding platform-known obscured content.
@@ -3733,7 +3753,7 @@ impl Window {
     /// Intersects the visual viewport with the full layout area inset by system
     /// safe areas and keyboard occlusion. Unknown overlays cannot be excluded.
     pub fn fully_visible_bounds(&self) -> Bounds<Pixels> {
-        let insets = self.platform_window.insets().effective();
+        let insets = self.insets().effective();
         let viewport = self.viewport_size();
         let left = insets.left.max(Pixels::ZERO).min(viewport.width);
         let top = insets.top.max(Pixels::ZERO).min(viewport.height);
@@ -4517,7 +4537,9 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::None);
         // RSCode: a view notified while this frame drew (a size measured in prepaint) waits in `dirty_views`, which
         // only the next frame reads; without one it stays stale until an unrelated event draws. A requested animation
-        // frame draws them already, and tests, which deliver none, would otherwise draw an animation forever.
+        // frame draws them already, and tests, which deliver none, would otherwise draw an animation forever. A view
+        // notified before it rendered in this frame left `dirty_views` as it rendered (`note_view_rendering`): a host
+        // that notifies a view in it on every render would otherwise draw the window again forever.
         if !self.invalidator.inner.borrow().dirty_views.is_empty() && self.next_frame_callbacks.borrow().is_empty() {
             self.invalidator.set_dirty(true);
         }
@@ -6847,7 +6869,12 @@ impl Window {
     /// Every `on_input` callback goes through here, `reentrant_window`'s included, as it replaces
     /// the one `new` registers.
     pub(crate) fn dispatch_platform_input(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
-        let event = event.scale_positions(1.0 / self.zoom_factor);
+        // The press nowhere is told by its exact position, which is no place in the window.
+        let event = if crate::fast::beyond_window::outside_press::is(&event) {
+            event
+        } else {
+            event.scale_positions(1.0 / self.zoom_factor)
+        };
         self.dispatch_event(event, cx)
     }
 
@@ -9895,6 +9922,13 @@ mod tests {
                     window.fully_visible_bounds(),
                     Bounds::new(point(px(10.), px(60.)), size(px(370.), px(390.)))
                 );
+                window.set_zoom_factor(2.0);
+                assert_eq!(window.insets().effective().bottom, px(175.));
+                assert_eq!(
+                    window.fully_visible_bounds(),
+                    Bounds::new(point(px(5.), px(30.)), size(px(185.), px(195.)))
+                );
+                window.set_zoom_factor(1.0);
                 window.request_virtual_keyboard();
                 window.dismiss_virtual_keyboard();
                 assert!(focus.is_focused(window));

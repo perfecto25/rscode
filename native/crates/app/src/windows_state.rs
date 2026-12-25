@@ -8,6 +8,7 @@ use gpui::{App, Bounds, DisplayId, Pixels, Window, WindowBounds, point, px, size
 use serde_json::{Value, json};
 use storage::state::FileStorage;
 
+use crate::keybindings::Os;
 use crate::uri::Uri;
 
 const WINDOWS_STATE_KEY: &str = "windowsState";
@@ -22,15 +23,20 @@ pub const FULLSCREEN: u64 = 3;
 pub const MIN_ZOOM_LEVEL: f64 = -8.;
 pub const MAX_ZOOM_LEVEL: f64 = 8.;
 
-/// `zoomLevelToZoomFactor` of platform/window/common/window.ts: each level is 20% larger or smaller.
+/// `zoomLevelToZoomFactor` of platform/window/common/window.ts: each level is 20% larger or smaller, down to
+/// Chromium's smallest page zoom (page_zoom.cc `kMinimumBrowserZoomFactor`), which level -8 is past.
 pub fn zoom_level_to_factor(level: f64) -> f32 {
-    (1.2_f64.powf(level)) as f32
+    1.2_f64.powf(level).max(0.25) as f32
 }
 
-/// The `window.zoomLevel` setting, clamped to `MIN_ZOOM_LEVEL..=MAX_ZOOM_LEVEL`; `0` when it is not a number.
-pub fn configured_zoom_level(settings: &config::service::Settings) -> f64 {
-    let level = settings.get_value(Some("window.zoomLevel"), &config::configuration::Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.);
+/// `applyZoom` caps every level it applies, also a stored one.
+pub fn clamp_zoom_level(level: f64) -> f64 {
     level.clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+}
+
+/// The `window.zoomLevel` setting, capped; `0` when it is not a number.
+pub fn configured_zoom_level(settings: &config::service::Settings) -> f64 {
+    clamp_zoom_level(settings.get_value(Some("window.zoomLevel"), &config::configuration::Overrides::default()).and_then(|value| value.as_f64()).unwrap_or(0.))
 }
 
 /// `IWindowState` of one window: its workspace file, folder (`folderUri`, of any scheme) or empty window backup
@@ -106,8 +112,29 @@ pub fn stored_ui_state(user_data: &Path, window: &WindowState, first_window: boo
     last_closed.or(last_active).filter(|_| first_window).and_then(|last| last.ui)
 }
 
+/// windowsStateHandler.ts `doGetNewWindowState` for a window without a stored state.
+pub fn new_window_bounds(os: Os, last_active: Option<WindowBounds>, bounds: Bounds<Pixels>, open: &[Bounds<Pixels>], setting: impl Fn(&str) -> Option<Value>) -> WindowBounds {
+    let dimensions = setting("window.newWindowDimensions");
+    match (dimensions.as_ref().and_then(Value::as_str).unwrap_or("default"), last_active) {
+        ("maximized", _) => WindowBounds::Maximized(bounds),
+        ("fullscreen", _) => WindowBounds::Fullscreen(bounds),
+        // windowsStateHandler.ts (vscode#19331): inherit only the mode of a full-screen window.
+        ("inherit" | "offset", Some(WindowBounds::Fullscreen(_))) => WindowBounds::Fullscreen(bounds),
+        ("inherit", Some(inherited)) => inherited,
+        ("offset", Some(WindowBounds::Windowed(inherited))) => WindowBounds::Windowed(cascade(inherited, open)),
+        ("offset", Some(inherited)) => inherited,
+        // GPUI shows the NSWindow before handing it to the app. Request the new Space at creation and
+        // keep the new window's own restore bounds. window.ts `useNativeFullScreen`: native tabs require it.
+        ("default", Some(WindowBounds::Fullscreen(_))) if os == Os::Macintosh
+            && (setting("window.nativeFullScreen") != Some(Value::Bool(false)) || setting("window.nativeTabs") == Some(Value::Bool(true))) => {
+            WindowBounds::Fullscreen(cascade(bounds, open))
+        }
+        _ => WindowBounds::Windowed(cascade(bounds, open)),
+    }
+}
+
 /// `ensureNoOverlap`: 30 points right and down until no open window shares the left or top edge.
-pub fn cascade(mut bounds: Bounds<Pixels>, open: &[Bounds<Pixels>]) -> Bounds<Pixels> {
+fn cascade(mut bounds: Bounds<Pixels>, open: &[Bounds<Pixels>]) -> Bounds<Pixels> {
     while open.iter().any(|other| other.origin.x == bounds.origin.x || other.origin.y == bounds.origin.y) {
         bounds.origin = bounds.origin + point(px(30.), px(30.));
     }
@@ -194,9 +221,10 @@ pub fn to_restore(setting: &str, last_active: Option<WindowState>, opened: Vec<W
     restore
 }
 
-/// `serializeWindowState` of an open window, with the level it zoomed itself to (`customZoomLevel`).
+/// `serializeWindowState` of an open window, with the level it zoomed itself to (`customZoomLevel`); simple full screen
+/// is the full screen mode over the bounds it restores.
 pub fn ui_state(window: &Window, zoom_level: Option<f64>, cx: &App) -> UiState {
-    let (mode, bounds) = match window.window_bounds() {
+    let (mode, bounds) = match crate::full_screen::window_bounds(window) {
         WindowBounds::Fullscreen(bounds) => (FULLSCREEN, bounds),
         WindowBounds::Maximized(bounds) => (MAXIMIZED, bounds),
         WindowBounds::Windowed(bounds) => (if window.is_maximized() { MAXIMIZED } else { NORMAL }, bounds),
@@ -243,7 +271,7 @@ fn parse(window: &Value) -> WindowState {
     let ui = &window["uiState"];
     let number = |key: &str| ui[key].as_f64();
     let ui = match (number("x"), number("y"), number("width"), number("height")) {
-        (Some(x), Some(y), Some(width), Some(height)) => Some(UiState { mode: ui["mode"].as_u64().unwrap_or(NORMAL), display: ui["display"].as_u64(), x, y, width, height, zoom_level: number("zoomLevel"), minimized: ui["minimized"] == true }),
+        (Some(x), Some(y), Some(width), Some(height)) => Some(UiState { mode: ui["mode"].as_u64().unwrap_or(NORMAL), display: ui["display"].as_u64(), x, y, width, height, zoom_level: number("zoomLevel").map(clamp_zoom_level), minimized: ui["minimized"] == true }),
         _ => None,
     };
     // `restoreWindowState`: `URI.parse` of the folder, any scheme.
@@ -291,6 +319,21 @@ mod tests {
 
     fn file_uri(path: &Path) -> Uri {
         Uri::file(&path.to_string_lossy())
+    }
+
+    /// `applyZoom` caps the level, so Zoom Out moves a window stored past the limit.
+    #[test]
+    fn a_stored_zoom_level_past_the_limit_is_capped() {
+        let window = parse(&json!({ "uiState": { "x": 0, "y": 0, "width": 800, "height": 600, "zoomLevel": 10 } }));
+        assert_eq!(window.ui.unwrap().zoom_level, Some(MAX_ZOOM_LEVEL));
+    }
+
+    /// VS Code's `devicePixelRatio` over the display's at these levels.
+    #[test]
+    fn the_smallest_zoom_factor_is_chromiums() {
+        assert_eq!(zoom_level_to_factor(MIN_ZOOM_LEVEL), 0.25);
+        assert!((zoom_level_to_factor(-7.) - 0.279_081_65).abs() < 1e-6);
+        assert!((zoom_level_to_factor(MAX_ZOOM_LEVEL) - 4.299_817).abs() < 1e-5);
     }
 
     #[test]
@@ -358,6 +401,39 @@ mod tests {
         assert_eq!(take_exact_restore(&dir), Some(ExactRestore { hide_application: true }));
         assert_eq!(take_exact_restore(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_default_new_window_follows_native_full_screen_only_on_mac() {
+        let bounds = Bounds::new(point(px(100.), px(50.)), size(px(1024.), px(768.)));
+        let previous = Bounds::new(point(px(20.), px(40.)), size(px(800.), px(600.)));
+        let fullscreen = Some(WindowBounds::Fullscreen(previous));
+        let new = |os, last, settings: Value| new_window_bounds(os, last, bounds, &[], |key| settings.get(key).cloned());
+        let windowed = WindowBounds::Windowed(bounds);
+        assert_eq!(new(Os::Macintosh, fullscreen, json!({"window.newWindowDimensions": "default"})), WindowBounds::Fullscreen(bounds));
+        assert_eq!(new(Os::Macintosh, Some(WindowBounds::Windowed(previous)), json!({})), windowed);
+        assert_eq!(new(Os::Macintosh, None, json!({})), windowed);
+        assert_eq!(new(Os::Macintosh, fullscreen, json!({"window.nativeFullScreen": false})), windowed);
+        assert_eq!(new(Os::Macintosh, fullscreen, json!({"window.nativeFullScreen": false, "window.nativeTabs": true})), WindowBounds::Fullscreen(bounds));
+        for os in [Os::Linux, Os::Windows] {
+            assert_eq!(new(os, fullscreen, json!({})), windowed);
+        }
+    }
+
+    #[test]
+    fn explicit_new_window_dimensions_take_precedence_over_native_full_screen() {
+        let bounds = Bounds::new(point(px(100.), px(50.)), size(px(1024.), px(768.)));
+        let previous = Bounds::new(point(px(20.), px(40.)), size(px(800.), px(600.)));
+        let new = |dimensions: &str, last| new_window_bounds(Os::Macintosh, Some(last), bounds, &[], |key| {
+            (key == "window.newWindowDimensions").then(|| json!(dimensions))
+        });
+        let fullscreen = WindowBounds::Fullscreen(previous);
+        assert_eq!(new("maximized", fullscreen), WindowBounds::Maximized(bounds));
+        for dimensions in ["inherit", "offset"] {
+            assert_eq!(new(dimensions, fullscreen), WindowBounds::Fullscreen(bounds));
+            assert_eq!(new(dimensions, WindowBounds::Windowed(previous)), WindowBounds::Windowed(previous));
+        }
+        assert_eq!(new("fullscreen", WindowBounds::Windowed(previous)), WindowBounds::Fullscreen(bounds));
     }
 
     #[test]

@@ -2,9 +2,9 @@
 // `prepareDebPackage`, `prepareRpmPackage`), shared by port/tools/linux/deb and port/tools/linux/rpm.
 import { chmodSync, closeSync, cpSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { vscodeSrc } from '../vscode-src.ts';
+import { vscodeSrc } from '../lib/vscode-src.ts';
 
-export function fill(product: Record<string, string>, text: string) {
+export function fill(product: Record<string, string>, text: string, executable?: string) {
 	const name = product.applicationName;
 	return text
 		.replaceAll('@@NAME_LONG@@', product.nameLong)
@@ -12,9 +12,14 @@ export function fill(product: Record<string, string>, text: string) {
 		.replaceAll('@@DESKTOP_NAME@@', product.linuxDesktopName)
 		.replaceAll('@@NAME@@', name)
 		.replaceAll('@@APPNAME@@', name)
-		.replaceAll('@@EXEC@@', `/usr/share/${name}/${name}`)
+		.replaceAll('@@EXEC@@', executable ?? `/usr/share/${name}/${name}`)
 		.replaceAll('@@ICON@@', product.linuxIconName)
 		.replaceAll('@@URLPROTOCOL@@', product.urlProtocol);
+}
+
+// Not upstream (port/notes.md "Open With for folders"): folders in the main entry's MimeType, as VSCodium's code.desktop.
+export function openFolders(desktop: string) {
+	return desktop.replace(/^MimeType=/m, 'MimeType=inode/directory;');
 }
 
 // The desktop entries, the workspace MIME type, the completions, the appdata and the icon, under `root` (the package's
@@ -31,7 +36,8 @@ export function writeSystemFiles(root: string, folder: string, product: Record<s
 		[join(import.meta.dir, 'code.appdata.xml'), `usr/share/appdata/${product.linuxDesktopName}.appdata.xml`],
 	]) {
 		mkdirSync(dirname(join(root, to)), { recursive: true, mode: 0o755 });
-		writeFileSync(join(root, to), fill(product, readFileSync(from, 'utf8')));
+		const text = fill(product, readFileSync(from, 'utf8'));
+		writeFileSync(join(root, to), from.endsWith('/code.desktop') ? openFolders(text) : text);
 		chmodSync(join(root, to), 0o644);
 	}
 	mkdirSync(join(root, 'usr/share/pixmaps'), { mode: 0o755 });

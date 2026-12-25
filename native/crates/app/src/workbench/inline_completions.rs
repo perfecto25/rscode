@@ -394,10 +394,11 @@ impl Workbench {
     /// preserved item's.
     fn set_inline_completion_lists(&mut self, lists: Vec<(u64, Value)>, for_suggest_widget: bool, preserve: Option<(u64, u64, u64)>, cx: &mut Context<Self>) {
         let Some(editor) = self.editors.active() else { return };
-        let lines = editor.document().lines.clone();
+        let document = editor.document();
+        let lines = &document.lines;
         let head = editor.selection().head;
         // `getDefaultRange`: from the word's start to the line end.
-        let word_start = editor.document().word_at(&self.languages, head.line, head.column).map_or(head.column, |word| word.start);
+        let word_start = document.word_at(&self.languages, head.line, head.column).map_or(head.column, |word| word.start);
         let default_range = (Position::new(head.line, word_start), Position::new(head.line, lines[head.line].chars().count()));
         let mut items = Vec::new();
         let mut list_ids = Vec::new();
@@ -411,7 +412,7 @@ impl Workbench {
                 if completion["isInlineEdit"] == json!(true) {
                     continue;
                 }
-                if let Some(item) = completion_item(&lines, default_range, editor.document().indentation, *handle, pid, completion) {
+                if let Some(item) = completion_item(lines, default_range, document.indentation, *handle, pid, completion) {
                     items.push(Item { forward_stable, suppress_suggestions, list_commands: list_commands.clone(), ..item });
                 }
             }
@@ -421,7 +422,8 @@ impl Workbench {
             true => &self.inline_completions.suggest_widget_items,
             false => &self.inline_completions.items,
         };
-        let preserved = preserve.and_then(|id| target.iter().find(|item| (item.handle, item.pid, item.idx) == id)).filter(|item| can_be_reused(item, &lines, head)).cloned();
+        let preserved = preserve.and_then(|id| target.iter().find(|item| (item.handle, item.pid, item.idx) == id)).filter(|item| can_be_reused(item, lines, head)).cloned();
+        drop(document);
         if let Some(preserved) = preserved {
             match items.iter().position(|item| item.edit == preserved.edit) {
                 Some(index) => items[..=index].rotate_right(1),
@@ -904,9 +906,9 @@ impl Workbench {
             .text_size(px(11.))
             .line_height(px(19.5))
             .text_color(self.color("editorHoverWidget.foreground"))
-            .child(self.inline_hint_button("editor.action.inlineSuggest.showPrevious", "Previous", "chevron-left", cycles, &context, cx))
+            .child(self.inline_hint_button("editor.action.inlineSuggest.showPrevious", &crate::nls::localize_key(Some("vs/editor/contrib/inlineCompletions/browser/hintsWidget/inlineCompletionsHintsWidget#previous"), "Previous"), "chevron-left", cycles, &context, cx))
             .child(div().id("inline-suggestion-count").debug_selector(|| "inline-suggestion-count".into()).min_w(px(19. + 2. * 3.)).p(px(3.)).flex().justify_center().children(count.map(|count| format!("{}/{count}", selected + 1))))
-            .child(self.inline_hint_button("editor.action.inlineSuggest.showNext", "Next", "chevron-right", cycles, &context, cx));
+            .child(self.inline_hint_button("editor.action.inlineSuggest.showNext", &crate::nls::localize_key(Some("vs/editor/contrib/inlineCompletions/browser/hintsWidget/inlineCompletionsHintsWidget#next"), "Next"), "chevron-right", cycles, &context, cx));
         for action in menu_group_actions(&self.menus, MenuId::InlineSuggestionToolbar, &context, |group| group.starts_with("primary")) {
             let MenuAction::Command { id, title, enabled, .. } = action else { continue };
             toolbar = toolbar.child(self.inline_status_bar_item(id, title, enabled, &context, cx));
@@ -935,7 +937,7 @@ impl Workbench {
             .rounded(px(4.))
             .cursor_pointer()
             .hover(|button| button.bg(self.color("toolbar.hoverBackground")))
-            .child(self.hover_target("inline-suggestion-more-hover", HoverContent::Text("More Actions...".into()), HoverOptions::action_item()))
+            .child(self.hover_target("inline-suggestion-more-hover", HoverContent::Text(crate::nls::localize_key(Some("vs/base/browser/ui/toolbar/toolbar#moreActions"), "More Actions...").into_owned()), HoverOptions::action_item()))
             .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 // The list's commands carry their own arguments: each runs as a command of its own.

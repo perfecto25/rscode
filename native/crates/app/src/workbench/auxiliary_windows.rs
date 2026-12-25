@@ -55,6 +55,8 @@ struct AuxiliaryWindowState {
     /// The new window's empty group took the focus in Chromium, which scrolled the split view over the overflowing
     /// watermark wrapper (editorgroupview.css) 16px: the group draws 16px up until it is clicked or gets an editor.
     focus_scrolled: bool,
+    /// The window's zoom level (window_zoom.rs).
+    zoom_level: f64,
 }
 
 /// What the title bar of an editor window shows of the window's state.
@@ -73,6 +75,22 @@ impl AuxiliaryWindows {
         self.active
     }
 
+    /// Every open window of the workbench, its own first.
+    pub(super) fn handles(&self) -> Vec<AnyWindowHandle> {
+        self.main_window.into_iter().chain(self.windows.iter().filter_map(|window| window.handle.map(AnyWindowHandle::from))).collect()
+    }
+
+    pub(super) fn zoom_level(&self, part: u32) -> Option<f64> {
+        self.windows.iter().find(|window| window.part == part).map(|window| window.zoom_level)
+    }
+
+    /// The level of the window of `part`, of every editor window without one.
+    pub(super) fn set_zoom_level(&mut self, part: Option<u32>, level: f64) {
+        for window in self.windows.iter_mut().filter(|window| part.is_none_or(|part| window.part == part)) {
+            window.zoom_level = level;
+        }
+    }
+
     fn part_of_window(&self, handle: AnyWindowHandle) -> Option<u32> {
         self.windows.iter().find(|window| window.handle.is_some_and(|own| AnyWindowHandle::from(own) == handle)).map(|window| window.part)
     }
@@ -82,14 +100,25 @@ impl AuxiliaryWindows {
 pub(crate) struct AuxiliaryWindow {
     workbench: WeakEntity<Workbench>,
     part: u32,
+    /// Whether the window was given the `Blurred` background on its last draw (`Theme::glass`): the editor window
+    /// follows the theme's glass the way the main window does, in its own render (`window_glass` there).
+    window_glass: bool,
     _activation: Subscription,
 }
 
 impl Render for AuxiliaryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let part = self.part;
-        match self.workbench.upgrade() {
-            Some(workbench) => workbench.update(cx, |workbench, cx| workbench.auxiliary_window_contents(part, window, cx)),
+        let workbench = self.workbench.upgrade();
+        match workbench {
+            Some(workbench) => workbench.update(cx, |workbench, cx| {
+                let glass = workbench.theme.glass();
+                if glass != self.window_glass {
+                    self.window_glass = glass;
+                    window.set_background_appearance(workbench.theme.window_background());
+                }
+                workbench.auxiliary_window_contents(part, window, cx)
+            }),
             None => div().into_any_element(),
         }
     }
@@ -234,7 +263,7 @@ impl Workbench {
             self.insert_moved_editor(editor);
         }
         for (source, copy) in copied {
-            self.copy_custom_text_editor(source, copy);
+            self.copy_custom_text_editor(source, copy, cx);
         }
         if let (Transfer::CopyGroup | Transfer::MoveGroup, Some(active)) = (transfer, active) {
             self.editors.activate(active.min(self.editors.editors.len().saturating_sub(1)));
@@ -290,7 +319,9 @@ impl Workbench {
         let group = self.editors.add_group(false);
         let layout = PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height));
         self.editor_groups.parked.push((part, layout));
-        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+        // auxiliaryWindowService.ts `createContainer`: a new window takes the active window's zoom level.
+        let zoom_level = self.part_zoom_level(self.auxiliary_windows.active);
+        self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false, zoom_level });
         self.auxiliary_windows.active = Some(part);
         self.open_auxiliary_window(part, bounds, cx);
         group
@@ -301,14 +332,17 @@ impl Workbench {
         let focus = self.editor_focus.clone();
         // Linux: the editor window takes the main window's title bar style (title_bar_style.rs).
         let window_decorations = super::title_bar_style::window_options_decorations(self.native_title_bar);
+        let simple_full_screen = self.uses_simple_full_screen();
+        // The editor window opens in the theme's glass, as the main window does (`main.rs` `window_options`).
+        let window_glass = self.theme.glass();
+        let window_background = self.theme.window_background();
         cx.defer(move |cx| {
             let titlebar = TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(10.), px(10.))) };
             // window.ts `WindowMinimumSize`.
-            let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::product::linux_desktop_name(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
+            let options = WindowOptions { window_background, window_bounds: Some(WindowBounds::Windowed(bounds)), titlebar: Some(titlebar), app_owns_titlebar_drag: true, window_min_size: Some(size(px(400.), px(270.))), app_id: crate::app_icon::window_app_id(), icon: crate::app_icon::window_icon(), window_decorations, ..Default::default() };
             let opened = cx.open_window_sync(options, |window, cx| {
-                // window.zoomPerWindow off: an editor window opens at the window.zoomLevel setting too.
-                if let Some(level) = workbench.upgrade().and_then(|workbench| workbench.read(cx).editor_window_zoom_level()) {
-                    window.set_zoom_factor(crate::windows_state::zoom_level_to_factor(level));
+                if let Some(level) = workbench.upgrade().and_then(|workbench| workbench.read(cx).auxiliary_windows.zoom_level(part)) {
+                    super::window_zoom::apply_zoom(level, window);
                 }
                 let closing = workbench.clone();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -322,13 +356,17 @@ impl Workbench {
                     true
                 });
                 super::title_bar_style::refresh_on_decorations_change(window);
+                crate::full_screen::prepare_window(window, simple_full_screen);
                 let activated = workbench.clone();
                 cx.new(|cx| AuxiliaryWindow {
                     workbench: workbench.clone(),
                     part,
+                    window_glass,
                     _activation: cx.observe_window_activation(window, move |_, window, cx| {
                         if window.is_window_active() {
                             let _ = activated.update(cx, |workbench, cx| workbench.window_activated(Some(part), cx));
+                        } else {
+                            let _ = activated.update(cx, |workbench, _| workbench.cancel_keybinding_repeat());
                         }
                     }),
                 })
@@ -351,6 +389,7 @@ impl Workbench {
     /// auxiliaryEditorPart.ts `close` (`doClose(true)`), when the window closes: its editors that would ask before
     /// closing (dirty ones) move to the main part's active group, the others close, and the part goes.
     pub(super) fn close_auxiliary_window(&mut self, part: u32, cx: &mut Context<Self>) {
+        self.cancel_keybinding_repeat();
         if !self.auxiliary_windows.windows.iter().any(|window| window.part == part) {
             return;
         }
@@ -448,6 +487,10 @@ impl Workbench {
         let auxiliary = self.auxiliary_part_of_window(window).is_some();
         context.insert("isAuxiliaryWindowFocusedContext".into(), json!(auxiliary));
         context.insert("isAuxiliaryWindow".into(), json!(auxiliary));
+        // titlebarPart.ts `IsCompactTitleBarContext`: an editor window's title bar is compact with its window
+        // (auxiliaryEditorPart.ts `updateOptions({ compact })`); the main window's never is.
+        let compact = self.auxiliary_part_of_window(window).is_some_and(|part| self.is_compact_part(part));
+        context.insert("isCompactTitleBar".into(), json!(compact));
     }
 
     /// An editor window: the title bar, the part's groups and the status bar with the part's editor status
@@ -481,7 +524,12 @@ impl Workbench {
             .bg(self.color("editor.background"))
             .text_color(self.color("foreground"))
             .text_size(px(13.))
-            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, _, cx| workbench.key_up(event, cx)))
+            .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, _, _| {
+                workbench.cancel_keybinding_repeat();
+                workbench.cancel_terminal_selection_on_press(event.button);
+            }))
+            .on_modifiers_changed(cx.listener(|workbench, event: &gpui::ModifiersChangedEvent, _, _| workbench.repeat_modifiers_changed(event.modifiers)))
+            .capture_key_up(cx.listener(|workbench, event: &gpui::KeyUpEvent, window, cx| workbench.key_up(event, window, cx)))
             .on_key_down(cx.listener(Self::tab_key_down))
             .child(title_bar)
             .child(editor)
@@ -537,7 +585,7 @@ impl Workbench {
             .text_size(px(12.))
             // statusbarpart.css: the focused part's 1px `statusBar.focusBorder` outline, as in the main window.
             .when_some(self.theme.color("statusBar.focusBorder").filter(|_| self.status_bar_focus.is_focused(window) && !self.status_entry_focus.contains_key(&window_id)), |bar, border| {
-                let radius = px(if super::is_tahoe_or_newer() { 16. } else { 10. });
+                let radius = px(super::window_corner_radius(window));
                 bar.child(div().absolute().inset_0().border_1().rounded_bl(radius).rounded_br(radius).border_color(border))
             })
             .child(self.status_bar_side(self.editor_status_items(foreground, window, cx)).h(px(22.)))
@@ -575,9 +623,7 @@ impl Workbench {
             auxiliary.push(json!({
                 "state": state,
                 "bounds": { "x": value(bounds.origin.x), "y": value(bounds.origin.y), "width": value(bounds.size.width), "height": value(bounds.size.height) },
-                // shortcut: editor windows keep no zoom level of their own yet (window_zoom.rs); restore one here
-                // when editorparts.state carries it.
-                "zoomLevel": 0,
+                "zoomLevel": self.auxiliary_windows.zoom_level(*part),
                 "compact": self.is_compact_part(*part),
             }));
         }
@@ -606,7 +652,10 @@ impl Workbench {
             let part = self.auxiliary_windows.last_part;
             let group = self.editors.add_group(false);
             self.editor_groups.parked.push((part, PartLayout::auxiliary(group, f32::from(bounds.size.width), f32::from(bounds.size.height))));
-            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false });
+            // Before window zoom every editor window was stored with the integer 0; a level of its own is a float.
+            let own_level = Some(&stored["zoomLevel"]).filter(|level| **level != json!(0)).and_then(Value::as_f64);
+            let zoom_level = own_level.map_or_else(|| self.current_zoom_level(), crate::windows_state::clamp_zoom_level);
+            self.auxiliary_windows.windows.push(AuxiliaryWindowState { part, handle: None, bounds: Rc::new(Cell::new(bounds)), compact: None, focus_scrolled: false, zoom_level });
             self.activate_group(group);
             self.restore_part_state(part, &stored["state"]);
             self.set_compact(part, stored["compact"] == true);
@@ -653,7 +702,12 @@ impl Workbench {
                 });
                 let released = workbench.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !dragging_tab(&released, cx) {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let Some(owner) = released.upgrade() else { return };
+                    Workbench::defer_unhandled_terminal_release(&owner, cx);
+                    if owner.read(cx).editor_groups.dragged_tab.is_none() {
                         return;
                     }
                     let dragged = released.update(cx, |workbench, _| {

@@ -937,7 +937,9 @@ impl PlatformInput {
 
     /// Scales every window-space position by `factor`. The platform reports positions in the
     /// display's logical pixels; a window with a UI zoom factor lays out in pixels shrunk by it.
-    /// Scroll and pinch deltas are distances, not positions, and stay as the platform reports them.
+    /// Scroll distances scale too, so content moves as far on the screen at every zoom factor, as
+    /// Chromium's `WheelEvent` divides its deltas by `devicePixelRatio`. A page step is relative to
+    /// the viewport, which is scaled already, and a pinch delta is a ratio.
     pub(crate) fn scale_positions(self, factor: f32) -> Self {
         if factor == 1.0 {
             return self;
@@ -966,6 +968,11 @@ impl PlatformInput {
             }
             PlatformInput::Scroll(mut event) => {
                 event.position = point(event.position);
+                event.delta = match event.delta {
+                    ScrollDelta::Pixels(delta) => ScrollDelta::Pixels(point(delta)),
+                    ScrollDelta::Lines(delta) => ScrollDelta::Lines(delta * factor),
+                    ScrollDelta::Pages(delta) => ScrollDelta::Pages(delta),
+                };
                 PlatformInput::Scroll(event)
             }
             PlatformInput::Pinch(mut event) => {

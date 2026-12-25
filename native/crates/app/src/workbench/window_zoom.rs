@@ -1,34 +1,52 @@
 //! windowActions.ts `BaseZoomAction` and platform/window/electron-browser/window.ts `applyZoom`: View: Zoom In,
-//! Zoom Out and Reset Zoom scale the whole window, as Chromium's page zoom does. A window follows
-//! `window.zoomLevel` until Zoom In or Zoom Out gives it a level of its own; with `window.zoomPerWindow` off, every
-//! window follows the setting instead.
+//! Zoom Out and Reset Zoom scale the whole window, as Chromium's page zoom does. Each window, an editor window too,
+//! has its level; with `window.zoomPerWindow` off, the commands write `window.zoomLevel` and zoom the workbench's
+//! windows together. Another workbench follows through its own settings.
 
 use config::configuration::Overrides;
-use gpui::{Context, Window};
+use gpui::{Context, Pixels, Window, px};
 use serde_json::json;
 
 use super::Workbench;
 use crate::commands::Outcome;
 use crate::windows_state::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL, zoom_level_to_factor};
 
+/// titlebarPart.ts `preventZoom` (titlebarpart.css `.counter-zoom`): zoomed out, the title bar stays as large as the
+/// window's own buttons. A title bar length times this is that length in the window's zoomed pixels.
+pub(super) fn title_bar_counter_zoom(window: &Window) -> f32 {
+    (1. / window.zoom_factor()).max(1.)
+}
+
+/// `px` for the title bar's lengths (`title_bar_counter_zoom`).
+pub(super) fn counter_zoomed(window: &Window) -> impl Fn(f32) -> Pixels + Copy + use<> {
+    let zoom = title_bar_counter_zoom(window);
+    move |length| px(length * zoom)
+}
+
+/// window.ts `applyZoom` on one window. macOS's buttons stay in the middle of the title bar (electron-browser
+/// titlebarPart.ts `layout`, window.ts `getMacOSWindowControlsPosition`).
+pub(super) fn apply_zoom(level: f64, window: &mut Window) {
+    let factor = zoom_level_to_factor(level);
+    window.set_zoom_factor(factor);
+    #[cfg(target_os = "macos")]
+    {
+        let offset = px((((35. * factor.max(1.)).round() - 14.) / 2.).floor());
+        window.set_traffic_light_position(gpui::point(offset, offset));
+    }
+}
+
 impl Workbench {
     pub(crate) fn register_window_zoom_commands(&mut self) {
-        self.commands.register("workbench.action.zoomIn", |workbench, _, window, cx| {
-            workbench.zoom_step(1., window, cx);
-            Outcome::done()
-        });
-        self.commands.register("workbench.action.zoomOut", |workbench, _, window, cx| {
-            workbench.zoom_step(-1., window, cx);
-            Outcome::done()
-        });
+        self.commands.register("workbench.action.zoomIn", |workbench, _, window, cx| workbench.zoom_step(1., window, cx));
+        self.commands.register("workbench.action.zoomOut", |workbench, _, window, cx| workbench.zoom_step(-1., window, cx));
         self.commands.register("workbench.action.zoomReset", |workbench, _, window, cx| {
-            workbench.zoom_reset(window, cx);
-            Outcome::done()
+            let level = if workbench.zoom_per_window() { workbench.configured_zoom_level() } else { 0. };
+            workbench.set_zoom_level(level, window, cx)
         });
     }
 
     /// `window.zoomPerWindow`, on unless the setting is exactly `false`.
-    fn zoom_per_window(&self) -> bool {
+    pub(super) fn zoom_per_window(&self) -> bool {
         self.settings.lock().unwrap().get_value(Some("window.zoomPerWindow"), &Overrides::default()) != Some(json!(false))
     }
 
@@ -37,95 +55,76 @@ impl Workbench {
         crate::windows_state::configured_zoom_level(&self.settings.lock().unwrap())
     }
 
-    /// The level an editor window opens at: the setting while `window.zoomPerWindow` is off, else none (zoom 1).
-    pub(crate) fn editor_window_zoom_level(&self) -> Option<f64> {
-        (!self.zoom_per_window()).then(|| self.configured_zoom_level())
-    }
-
-    /// The level this window shows: its own, else the setting.
+    /// The level the main window shows: its own, else the setting.
     pub(crate) fn current_zoom_level(&self) -> f64 {
         self.zoom_level.unwrap_or_else(|| self.configured_zoom_level())
     }
 
-    fn zoom_step(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
-        // shortcut: a key in an editor window reaches its owner's workbench, but editor windows keep no zoom
-        // level of their own yet; upgrade when editorparts.state carries one per part.
-        if window.root::<Workbench>().flatten().is_none() {
-            return;
-        }
-        let level = (self.current_zoom_level() + delta).round();
+    /// windowImpl.ts `getZoomLevel` of a window that loads: its own `level`, else the setting.
+    pub(crate) fn restore_zoom_level(&mut self, level: Option<f64>, window: &mut Window) {
+        self.zoom_level = level;
+        apply_zoom(self.current_zoom_level(), window);
+    }
+
+    /// `getZoomLevel` of the window of `part`, the main window's without one.
+    pub(super) fn part_zoom_level(&self, part: Option<u32>) -> f64 {
+        part.and_then(|part| self.auxiliary_windows.zoom_level(part)).unwrap_or_else(|| self.current_zoom_level())
+    }
+
+    fn zoom_step(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        let level = self.part_zoom_level(self.auxiliary_part_of_window(window)) + delta;
+        // `Math.round`: a half rounds up, also below zero.
+        self.set_zoom_level((level + 0.5).floor(), window, cx)
+    }
+
+    /// `BaseZoomAction.setZoomLevel`: a level past a limit changes nothing (microsoft/vscode#48357), nor does a
+    /// setting that cannot be written.
+    fn set_zoom_level(&mut self, level: f64, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
         if !(MIN_ZOOM_LEVEL..=MAX_ZOOM_LEVEL).contains(&level) {
-            return;
+            return Outcome::done();
         }
-        if self.zoom_per_window() {
-            self.zoom_level = Some(level);
-            window.set_zoom_factor(zoom_level_to_factor(level));
-            cx.notify();
-        } else {
-            self.apply_zoom_to_all_windows(level, window, cx);
+        if !self.zoom_per_window() {
+            let before = self.model_creation_options();
+            let written = self.settings.lock().unwrap().update_value_derived("window.zoomLevel", Some(&json!(level as i64)));
+            match written {
+                Ok(change) if !change.is_empty() => self.configuration_changed(&change, before, cx),
+                Ok(_) => {}
+                Err(error) => return Outcome::error(error),
+            }
+            self.zoom_all_windows(level, cx);
+            return Outcome::done();
         }
+        match self.auxiliary_part_of_window(window) {
+            Some(part) => self.auxiliary_windows.set_zoom_level(Some(part), level),
+            None => self.set_main_zoom_level(level),
+        }
+        apply_zoom(level, window);
+        cx.notify();
+        Outcome::done()
     }
 
-    fn zoom_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // shortcut: as `zoom_step`, editor windows have no zoom level of their own yet.
-        if window.root::<Workbench>().flatten().is_none() {
-            return;
-        }
-        if self.zoom_per_window() {
-            self.zoom_level = None;
-            window.set_zoom_factor(zoom_level_to_factor(self.configured_zoom_level()));
-            cx.notify();
-        } else {
-            self.apply_zoom_to_all_windows(0., window, cx);
-        }
+    /// window.ts `handleOnDidChangeZoomLevel`: only a level other than the setting is the window's own.
+    fn set_main_zoom_level(&mut self, level: f64) {
+        self.zoom_level = (level != self.configured_zoom_level()).then_some(level);
     }
 
-    /// `applyZoom(level, ApplyZoomTarget.ALL_WINDOWS)`: the setting changes and every window follows it.
-    fn apply_zoom_to_all_windows(&mut self, level: f64, window: &mut Window, cx: &mut Context<Self>) {
-        self.update_user_setting("window.zoomLevel", json!(level));
-        let factor = zoom_level_to_factor(level);
-        let current = window.window_handle();
-        self.zoom_level = None;
-        for handle in cx.windows() {
-            if handle == current {
-                continue;
+    /// `applyZoom(level, ApplyZoomTarget.ALL_WINDOWS)`: the main window and its editor windows. Deferred, because
+    /// this runs inside the update of one of them.
+    fn zoom_all_windows(&mut self, level: f64, cx: &mut Context<Self>) {
+        self.set_main_zoom_level(level);
+        self.auxiliary_windows.set_zoom_level(None, level);
+        let handles = self.auxiliary_windows.handles();
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| apply_zoom(level, window));
             }
-            if let Some(workbench) = handle.downcast::<Workbench>() {
-                let _ = workbench.update(cx, |workbench, window, cx| {
-                    workbench.zoom_level = None;
-                    window.set_zoom_factor(factor);
-                    cx.notify();
-                });
-            } else {
-                let _ = handle.update(cx, |_, window, _| window.set_zoom_factor(factor));
-            }
-        }
-        window.set_zoom_factor(factor);
+        });
         cx.notify();
     }
 
-    /// `windowImpl.ts` `onConfigurationUpdated`: a changed `window.zoomLevel`, or `window.zoomPerWindow` turning
-    /// off, zooms the windows that follow the setting. Deferred, because this runs inside the workbench's update.
+    /// window.ts `onDidChangeConfiguredWindowZoomLevel`.
     pub(super) fn apply_configured_zoom(&mut self, cx: &mut Context<Self>) {
-        let level = self.configured_zoom_level();
-        let per_window = self.zoom_per_window();
-        let factor = zoom_level_to_factor(level);
-        cx.defer(move |cx| {
-            for handle in cx.windows() {
-                if let Some(workbench) = handle.downcast::<Workbench>() {
-                    let _ = workbench.update(cx, |workbench, window, cx| {
-                        if per_window && workbench.zoom_level.is_some() {
-                            return;
-                        }
-                        workbench.zoom_level = None;
-                        window.set_zoom_factor(factor);
-                        cx.notify();
-                    });
-                } else if !per_window {
-                    let _ = handle.update(cx, |_, window, _| window.set_zoom_factor(factor));
-                }
-            }
-        });
+        self.zoom_all_windows(self.configured_zoom_level(), cx);
     }
 }
 
@@ -144,14 +143,25 @@ mod tests {
     use crate::workbench::Workbench;
 
     fn workbench(cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
+        workbench_with("default", "{}", None, cx)
+    }
+
+    /// A workbench with the user settings `user`, and a folder with `.vscode/settings.json` `folder`.
+    fn workbench_with<'a>(name: &str, user: &str, folder: Option<&str>, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext) {
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
         let theme = load_theme(&[themes], "Dark Modern").unwrap();
-        let dir = std::env::temp_dir().join(format!("rscode-window-zoom-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rscode-window-zoom-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("User")).unwrap();
-        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), None)));
+        std::fs::write(dir.join("User/settings.json"), user).unwrap();
+        let workspace = folder.map(|settings| {
+            std::fs::create_dir_all(dir.join("folder/.vscode")).unwrap();
+            std::fs::write(dir.join("folder/.vscode/settings.json"), settings).unwrap();
+            config::workspace::Workspace::folder(dir.join("folder"))
+        });
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), dir.join("User"), workspace.clone())));
         let host = HostSync::new(std::sync::mpsc::channel().0);
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, Languages::new(&[]), settings, host, cx));
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, workspace, Languages::new(&[]), settings, host, cx));
         cx.run_until_parked();
         (workbench, cx)
     }
@@ -183,6 +193,74 @@ mod tests {
         run(&workbench, "workbench.action.zoomIn", cx);
         run(&workbench, "workbench.action.zoomReset", cx);
         assert_eq!(zoom(cx, &workbench), (0., 1.), "Reset Zoom returns the window to the window.zoomLevel setting");
+    }
+
+    /// With `window.zoomPerWindow` off the setting is written where it is defined, so each step counts from the last.
+    #[gpui::test]
+    fn shared_zoom_steps_past_a_level_the_folder_sets(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("folder", r#"{ "window.zoomPerWindow": false }"#, Some(r#"{ "window.zoomLevel": 2 }"#), cx);
+        run(&workbench, "workbench.action.zoomIn", cx);
+        run(&workbench, "workbench.action.zoomIn", cx);
+        let (level, factor) = zoom(cx, &workbench);
+        assert_eq!((level, workbench.read_with(cx, |workbench, _| workbench.configured_zoom_level())), (4., 4.));
+        assert!((factor - 1.2_f32.powi(4)).abs() < 1e-4, "got {factor}");
+    }
+
+    /// windowActions.ts awaits `updateValue` before `applyZoom`.
+    #[gpui::test]
+    fn a_setting_that_cannot_be_written_leaves_the_zoom(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench_with("refused", r#"{ "window.zoomPerWindow": false, "#, None, cx);
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("workbench.action.zoomIn", Vec::new(), window, cx));
+        cx.run_until_parked();
+        assert!(matches!(outcome, crate::commands::Outcome::Ready(Err(_))), "the command fails, which warns the user");
+        assert_eq!(zoom(cx, &workbench), (0., 1.));
+    }
+
+    /// titlebarPart.ts `preventZoom`: the bar grows with the window, and shrinks no further than the window's buttons.
+    #[gpui::test]
+    fn the_title_bar_keeps_its_size_while_the_window_is_zoomed_out(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let mut sizes = |command: &str| {
+            run(&workbench, command, cx);
+            run(&workbench, command, cx);
+            let factor = zoom(cx, &workbench).1;
+            let mut on_screen = |selector: &'static str| (f32::from(cx.debug_bounds(selector).unwrap().size.height) * factor * 10.).round() / 10.;
+            let sizes = [on_screen("titlebar"), on_screen("command-center-center"), on_screen("workbench.action.togglePanel")];
+            run(&workbench, "workbench.action.zoomReset", cx);
+            sizes
+        };
+        assert_eq!(sizes("workbench.action.zoomOut"), [35., 24., 22.]);
+        // To the half pixel layout snaps to.
+        assert_eq!(sizes("workbench.action.zoomIn"), [50.5, 34.5, 31.5]);
+    }
+
+    /// Each window reads its own workspace's settings.
+    #[gpui::test]
+    fn a_folders_zoom_settings_leave_another_workbench_alone(cx: &mut TestAppContext) {
+        let (other, other_cx) = workbench_with("other", "{}", None, cx);
+        run(&other, "workbench.action.zoomIn", other_cx);
+        let before = zoom(other_cx, &other);
+        let (workbench, cx) = workbench_with("own", "{}", Some("{}"), &mut other_cx.cx);
+        let folder = workbench.read_with(cx, |workbench, _| workbench.settings.lock().unwrap().workspace.as_ref().unwrap().folders[0].fs_path().to_path_buf());
+        std::fs::write(folder.join(".vscode/settings.json"), r#"{ "window.zoomLevel": 3, "window.zoomPerWindow": false }"#).unwrap();
+        workbench.update(cx, |workbench, cx| workbench.reload_changed_settings_files(cx));
+        cx.run_until_parked();
+        let (level, factor) = zoom(cx, &workbench);
+        assert_eq!(level, 3.);
+        assert!((factor - 1.2_f32.powi(3)).abs() < 1e-4, "got {factor}");
+        let mut other_cx = VisualTestContext::from_window(other.read_with(cx, |other, _| other.auxiliary_windows.handles()[0]), cx);
+        assert_eq!(zoom(&mut other_cx, &other), before);
+    }
+
+    #[gpui::test]
+    fn the_default_shortcuts_zoom_the_window(cx: &mut TestAppContext) {
+        let (workbench, cx) = workbench(cx);
+        let no_user_keybindings = std::env::temp_dir().join("rscode-window-zoom-no-keybindings.json");
+        workbench.update(cx, |workbench, _| workbench.load_keybindings(crate::keybindings::default_keybindings(&[]), no_user_keybindings));
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary-="));
+        assert_eq!(zoom(cx, &workbench).0, 1.);
+        cx.simulate_keystrokes(&crate::keybindings::primary_keys("secondary--"));
+        assert_eq!(zoom(cx, &workbench), (0., 1.));
     }
 
     /// Platform input reaches a window through the callback GPUI's `reentrant_window` registers, which replaces the

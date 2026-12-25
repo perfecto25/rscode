@@ -3,12 +3,26 @@
 //! editor when it shows it. The host hears the change first, so every provider request follows the edit.
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::Context;
+use gpui::{Context, Task};
 
 use super::Workbench;
 use crate::editor::{ContentChanged, EditReason, Reveal, VerticalReveal, uri_string};
 use crate::navigation::Reason;
+
+/// sectionHeaders.ts `computeSectionHeaders` and unicodeHighlighter.ts `_updateSoon`: `RunOnceScheduler`s of 250 ms
+/// that each content change of the code editor starts again.
+const FIND_SOON: Duration = Duration::from_millis(250);
+
+/// The code editor whose section headers and unicode highlights wait for `FIND_SOON` after its last edit. Meanwhile
+/// the ones found before move with the edits, as their decorations do upstream (minimap_view.rs
+/// `minimap_section_labels`, unicode_highlight.rs `unicode_highlights`).
+#[derive(Default)]
+pub(super) struct FindSoon {
+    pub model_id: Option<u32>,
+    task: Option<Task<()>>,
+}
 
 /// How the active editor's cursors moved with an announcement.
 pub(super) struct Cursor<'a> {
@@ -44,9 +58,9 @@ impl Workbench {
         }
     }
 
-    /// `model_content_changed` for an edit the active editor made from its own input (a key, an editor command, a
-    /// click): the parts that show the editor draw again (`notify_active_editor_parts`), all of them when the
-    /// change shows elsewhere too.
+    /// `model_content_changed` for an edit made through the active editor: from its own input (a key, an editor
+    /// command, a click, a snippet) or an extension's TextEditor (mainThreadEditor.ts `applyEdits`): the parts that
+    /// show the editor draw again (`notify_active_editor_parts`), all of them when the change shows elsewhere too.
     pub(super) fn editor_content_changed(&mut self, change: Option<ContentChanged>, cursor: Cursor, cx: &mut Context<Self>) {
         match self.announce_model_change(change, cursor, cx) {
             Some(true) => self.notify_active_editor_parts(cx),
@@ -64,8 +78,9 @@ impl Workbench {
         cx.notify();
     }
 
-    /// `cursor_position_changed` for a move the active editor made from its own input (a key, an editor command, a
-    /// click): the parts that show the editor draw again (`notify_active_editor_parts`).
+    /// `cursor_position_changed` for a move made through the active editor: from its own input (a key, an editor
+    /// command, a click) or an extension's TextEditor (mainThreadEditor.ts `setSelections`): the parts that show the
+    /// editor draw again (`notify_active_editor_parts`).
     pub(super) fn editor_cursor_changed(&mut self, cursor: Cursor, cx: &mut Context<Self>) {
         self.editor_content_changed(None, cursor, cx);
     }
@@ -125,6 +140,8 @@ impl Workbench {
         if change.is_none() && !moved {
             return;
         }
+        // coreCommands.ts and the mouse set `CursorChangeReason.Explicit`; an edit, an API call or a jump does not.
+        self.cursor_glide.borrow_mut().explicit = change.is_none() && matches!(source, "keyboard" | "mouse");
         self.find_editor_edited(change);
         self.record_navigation(Some(if change.is_some() { Reason::Edit } else { Reason::of_source(source) }));
         if change.is_none() {
@@ -174,6 +191,21 @@ impl Workbench {
         self.inlay_hints_content_changed(cx);
         self.color_detector_content_changed(cx);
         self.color_picker_content_changed(cx);
+        self.find_soon_content_changed(cx);
+    }
+
+    /// `onDidChangeModelContent`: `schedule()` of the section headers and the unicode highlights; when it runs, the
+    /// editor's next frame finds them again.
+    fn find_soon_content_changed(&mut self, cx: &mut Context<Self>) {
+        let model_id = self.editors.active().expect("shown").model_id;
+        self.find_soon.model_id = Some(model_id);
+        self.find_soon.task = Some(cx.spawn(async move |workbench, cx| {
+            cx.background_executor().timer(FIND_SOON).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.find_soon.model_id = None;
+                workbench.notify_editor_parts(Some(model_id), cx);
+            });
+        }));
     }
 }
 

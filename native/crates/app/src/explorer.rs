@@ -62,10 +62,8 @@ pub struct FileTree {
     provider_children: RefCell<HashMap<PathBuf, Option<Result<Vec<Child>, String>>>>,
     /// The folders `provider_children` misses, for the workbench to read (`take_provider_reads`).
     provider_reads: RefCell<Vec<(PathBuf, files::Resource)>>,
-    /// The rows as the tree last listed them, and the focused row in them, for readers that run several times a frame
-    /// (`Workbench::key_context`), as listService.ts keeps the tree's keys from its model and not from the disk. Kept
-    /// until the tree's state changes (`invalidate_rows`) or the Explorer draws, which lists them again (`list_rows`).
-    shown_rows: RefCell<Option<Rc<[Row]>>>,
+    /// The last drawn scroll offset and rows, also used by `focused_row` for `Workbench::key_context`.
+    shown_rows: RefCell<Option<(f32, Rc<[Row]>)>>,
     focused_row: RefCell<Option<(PathBuf, Option<FocusedRow>)>>,
 }
 
@@ -98,6 +96,8 @@ pub struct Row {
     pub is_dir: bool,
     /// A file other files are nested under; it has a twistie as a folder does.
     pub has_nests: bool,
+    /// A child of a file nest (explorerViewer.ts `nestedParent`).
+    pub is_nested: bool,
     pub expanded: bool,
     /// The new item's row: no name yet, `path` is its parent.
     pub is_new: bool,
@@ -409,8 +409,11 @@ impl FileTree {
             if items.contains(&item) {
                 continue;
             }
-            let nested = match (respect_multi_selection && !ignore_nested_children, item.parent().filter(|_| !item.is_dir())) {
-                (true, Some(folder)) => self.entries(folder).iter().find(|entry| entry.child.path == item).filter(|_| !self.nest_expanded(&item)).map(|entry| entry.nested.clone()),
+            // explorerModel.ts roots stay directories even when deleted. Their parent can be outside the workspace (rscode#1244).
+            let nested = match (respect_multi_selection && !ignore_nested_children, item.parent()) {
+                (true, Some(folder)) if !self.is_root(&item) && !item.is_dir() => {
+                    self.entries(folder).iter().find(|entry| entry.child.path == item).filter(|_| !self.nest_expanded(&item)).map(|entry| entry.nested.clone())
+                }
                 _ => None,
             };
             items.push(item);
@@ -676,10 +679,17 @@ impl FileTree {
         self.filter.as_ref().is_some_and(|filter| !filter.marked.contains(path))
     }
 
-    /// `rows`, kept for `focused_row`: the Explorer's draw lists them with this.
-    pub fn list_rows(&self) -> Rc<[Row]> {
+    /// Reuse the last listing when the viewport scrolls. A stationary redraw still checks the disk for changes the
+    /// watcher missed or excluded, and `invalidate_rows` makes even a scrolling redraw list the rows again.
+    pub fn list_rows(&self, scroll_offset: f32) -> Rc<[Row]> {
+        if let Some((previous_offset, rows)) = self.shown_rows.borrow_mut().as_mut()
+            && *previous_offset != scroll_offset
+        {
+            *previous_offset = scroll_offset;
+            return rows.clone();
+        }
         let rows: Rc<[Row]> = self.rows().into();
-        *self.shown_rows.borrow_mut() = Some(rows.clone());
+        *self.shown_rows.borrow_mut() = Some((scroll_offset, rows.clone()));
         self.focused_row.borrow_mut().take();
         rows
     }
@@ -701,7 +711,7 @@ impl FileTree {
         {
             return row.clone();
         }
-        let shown = self.shown_rows.borrow().clone();
+        let shown = self.shown_rows.borrow().as_ref().map(|(_, rows)| rows.clone());
         let rows = shown.unwrap_or_else(|| self.rows_to(focused).into());
         let row = rows.iter().position(|row| row.path == *focused).map(|index| FocusedRow { row: rows[index].clone(), has_child: rows.get(index + 1).is_some_and(|child| child.depth > rows[index].depth) });
         *self.focused_row.borrow_mut() = Some((focused.clone(), row.clone()));
@@ -725,7 +735,7 @@ impl FileTree {
             let folder = &self.workspace.folders[0];
             // explorerViewer.ts `getChildren`: a single folder that fails to resolve shows a file item of its own resource.
             if self.root_error(folder.fs_path()).is_some() {
-                rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() });
+                rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: false, has_nests: false, is_nested: false, expanded: false, is_new: false, compressed: Vec::new() });
                 return rows;
             }
             self.push_children(folder.fs_path(), 1, toward, &mut rows);
@@ -736,7 +746,7 @@ impl FileTree {
                 continue;
             }
             let expanded = self.expanded.contains(folder.fs_path());
-            rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: true, has_nests: false, expanded, is_new: false, compressed: Vec::new() });
+            rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: true, has_nests: false, is_nested: false, expanded, is_new: false, compressed: Vec::new() });
             if expanded && toward.is_none_or(|path| path.starts_with(folder.fs_path())) {
                 self.push_children(folder.fs_path(), 2, toward, &mut rows);
             }
@@ -757,7 +767,7 @@ impl FileTree {
             }
             let Entry { child: Child { path, name, is_dir, .. }, nested, is_new } = entry.clone();
             if is_new {
-                rows.push(Row { path, name, depth, is_dir, has_nests: false, expanded: false, is_new: true, compressed: Vec::new() });
+                rows.push(Row { path, name, depth, is_dir, has_nests: false, is_nested: false, expanded: false, is_new: true, compressed: Vec::new() });
                 continue;
             }
             if self.is_filtered_out(&path) {
@@ -773,12 +783,12 @@ impl FileTree {
                 true => self.expanded.contains(&path),
                 false => has_nests && self.nest_expanded(&path),
             };
-            rows.push(Row { path: path.clone(), name, depth, is_dir, has_nests, expanded, is_new: false, compressed });
+            rows.push(Row { path: path.clone(), name, depth, is_dir, has_nests, is_nested: false, expanded, is_new: false, compressed });
             if expanded && is_dir && toward.is_none_or(|toward| toward.starts_with(&path)) {
                 self.push_children(&path, depth + 1, toward, rows);
             }
             if expanded && has_nests {
-                rows.extend(nested.into_iter().filter(|child| !self.is_filtered_out(&child.path)).map(|Child { path, name, .. }| Row { path, name, depth: depth + 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() }));
+                rows.extend(nested.into_iter().filter(|child| !self.is_filtered_out(&child.path)).map(|Child { path, name, .. }| Row { path, name, depth: depth + 1, is_dir: false, has_nests: false, is_nested: true, expanded: false, is_new: false, compressed: Vec::new() }));
             }
         }
     }
@@ -1134,6 +1144,20 @@ mod tests {
         assert_eq!(tree.folder_for(&root), root);
     }
 
+    /// explorerModel.ts roots are `isDirectory`: a click on a root deleted from the disk selects it, and the context
+    /// is the root alone, without the files nested under a file (rscode#1244: it read the root's parent and panicked).
+    #[test]
+    fn a_click_on_a_deleted_root_gives_it_as_the_context() {
+        let dir = std::env::temp_dir().join(format!("explorer-deleted-root-click-test-{}", std::process::id()));
+        let (kept, gone) = (dir.join("kept"), dir.join("gone"));
+        std::fs::create_dir_all(&kept).unwrap();
+        let folders = vec![config::workspace::WorkspaceFolder::file(kept, "kept".into()), config::workspace::WorkspaceFolder::file(gone.clone(), "gone".into())];
+        let mut tree = FileTree::new(Workspace { file: Some(dir.join("w.code-workspace")), folders, transient: false }, crate::default_settings());
+        tree.click_select(&gone, false, false);
+        assert_eq!(tree.context(true, false), vec![gone]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// explorerModel.ts `fetchChildren`: a root of a scheme no file system provider serves fails `fileService.resolve`
     /// with ENOPRO and shows no children, read from its URI, not from the disk at its path (a folder of files here). A
     /// single folder shows itself as the error item; in a workspace the expanded root has no children.
@@ -1194,6 +1218,32 @@ mod tests {
         assert_eq!(names(&tree), [("a.txt".to_string(), 1)], "the mtime did not change, so the folder was not read");
         set_mtime(5);
         assert_eq!(names(&tree), [("a.txt".to_string(), 1), ("b.txt".to_string(), 1)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scrolled_explorer_rows_refresh_after_disk_changes() {
+        let root = std::env::temp_dir().join(format!("explorer-scroll-rows-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let tree = FileTree::new(Workspace::folder(root.clone()), crate::default_settings());
+        let names = |offset| tree.list_rows(offset).iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+        let disk_reads = || DISK_READS.with(std::cell::Cell::get);
+
+        assert_eq!(names(0.), ["a.txt"]);
+        let reads = disk_reads();
+        assert_eq!(names(-22.), ["a.txt"]);
+        assert_eq!(disk_reads(), reads);
+
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        std::fs::write(root.join("b.txt"), "").unwrap();
+        assert_eq!(names(-22.), ["b.txt"]);
+
+        assert_eq!(names(-44.), ["b.txt"]);
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        std::fs::write(root.join("c.txt"), "").unwrap();
+        tree.invalidate_rows();
+        assert_eq!(names(-66.), ["c.txt"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1454,6 +1504,7 @@ mod tests {
             "the default patterns nest a.js and, through it, a.js.map under a.ts; names match without case"
         );
         assert!(rows[1].expanded, "explorer.fileNesting.expand defaults to true");
+        assert_eq!(rows.iter().filter(|row| row.is_nested).map(|row| row.name.as_str()).collect::<Vec<_>>(), ["a.js", "a.js.map", "Package-Lock.json"]);
 
         tree.set_expanded(&root.join("a.ts"), false);
         assert_eq!(names(&tree).len(), 5);

@@ -567,6 +567,16 @@ mod tests {
             platform_window.hit_test_native_view(blocked_except_scroll),
             None
         );
+
+        // The platform asks in its own pixels, which a zoomed window has fewer of.
+        window
+            .update(cx, |_, window, _| window.set_zoom_factor(2.))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(platform_window.hit_test_native_view(uncovered * 2.), Some(id));
+        assert_eq!(platform_window.hit_test_native_view(covered * 2.), None);
+        assert_eq!(platform_window.hit_test_native_view(outside), Some(id));
+        assert_eq!(platform_window.hit_test_native_view(outside * 2.), None);
     }
 
     #[gpui::test]

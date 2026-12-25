@@ -21,7 +21,14 @@ const HEADER_HEIGHT: f32 = 24.;
 const ROW_HEIGHT: f32 = 24.;
 const SASH_SIZE: f32 = 4.;
 /// The columns' weights, minimum and maximum widths; table.ts gives a column without them 120px to infinity.
-const COLUMNS: [(&str, f32, f32, f32); 5] = [("", 0., 36., 36.), ("Code", 1., 100., 300.), ("Message", 4., 120., f32::INFINITY), ("File", 2., 120., f32::INFINITY), ("Source", 1., 100., 300.)];
+type Column = (fn() -> String, f32, f32, f32);
+const COLUMNS: [Column; 5] = [
+    (String::new, 0., 36., 36.),
+    (|| crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markersTable#codeColumnLabel"), "Code").into_owned(), 1., 100., 300.),
+    (|| crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markersTable#messageColumnLabel"), "Message").into_owned(), 4., 120., f32::INFINITY),
+    (|| crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markersTable#fileColumnLabel"), "File").into_owned(), 2., 120., f32::INFINITY),
+    (|| crate::nls::localize_key(Some("vs/workbench/contrib/markers/browser/markersTable#sourceColumnLabel"), "Source").into_owned(), 1., 100., 300.),
+];
 
 /// `MarkerTableItem`: a marker with the filter text's matches in its columns.
 pub struct TableItem {
@@ -108,7 +115,7 @@ impl Workbench {
             .flex()
             .items_center()
             .font_weight(FontWeight::SEMIBOLD)
-            .children(COLUMNS.iter().zip(&columns).map(|((title, ..), width)| div().w(px(*width)).flex_none().pl(px(10.)).truncate().child(*title)));
+            .children(COLUMNS.iter().zip(&columns).map(|((title, ..), width)| div().w(px(*width)).flex_none().pl(px(10.)).truncate().child(title())));
         // listView.ts renders only the rows in view; the rows out of it are one space of their height on each side.
         let view = self.list_view_range("problems-tree", window);
         let first = ((view.start / ROW_HEIGHT).floor().max(0.) as usize).min(items.len());
@@ -164,6 +171,7 @@ impl Workbench {
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         div()
             .id(("problems-table-row", index))
+            .debug_selector(|| format!("problems-table-row-{index}"))
             .h(px(ROW_HEIGHT))
             .flex_none()
             .flex()
@@ -176,8 +184,14 @@ impl Workbench {
             .child(cell(columns[0]).child(self.icon(icon, 16., 16., color)))
             .child(cell(columns[1]).child(code))
             .child(cell(columns[2]).child(highlighted(&marker.message, &item.message, highlight)))
-            .child(cell(columns[3]).child(highlighted(&item.file, &item.file_matches, highlight).flex_none()).child(div().ml(px(6.)).opacity(0.7).min_w_0().truncate().child(format!("[Ln {}, Col {}]", marker.start_line, marker.start_column))))
+            .child(cell(columns[3]).child(highlighted(&item.file, &item.file_matches, highlight).flex_none()).child(div().ml(px(6.)).opacity(0.7).min_w_0().truncate().child(crate::nls::localize_args("vs/workbench/contrib/markers/browser/messages#markers.panel.at.ln.col.number", "[Ln {0}, Col {1}]", &[&marker.start_line.to_string(), &marker.start_column.to_string()]))))
             .child(cell(columns[4]).child(highlighted(marker.source.as_deref().unwrap_or_default(), &item.source, highlight)))
+            .on_mouse_down(MouseButton::Right, {
+                let marker = marker.clone();
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    workbench.show_problems_marker_context_menu(&marker, event.position, window, cx);
+                })
+            })
             .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_marker_related(&target, window, cx)))
             .into_any_element()
     }
